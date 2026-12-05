@@ -11,10 +11,17 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import pyodbc
+from opentelemetry.instrumentation.dbapi import trace_integration
 
+from telemetry import track_event
 from vault import get_secret
 
 logger = logging.getLogger(__name__)
+
+# Step 5: Application Insights can't see pyodbc on its own. Wrapping connect()
+# once makes every query a SQL dependency call, nested under the request that
+# ran it. Query text is recorded with its ? placeholders, never the values.
+trace_integration(pyodbc, "connect", "mssql")
 
 
 # ------------------------------------------------------------------ connections
@@ -218,7 +225,7 @@ def run_validation_sweep():
     """PATCH /api/drafts/validate. The spec's five steps, in order, as ONE
     transaction: if any step fails, nothing from this run is saved."""
     ran_at = datetime.now(timezone.utc)
-    drafts_created = tickets_flagged = 0
+    created, tickets_flagged = [], 0     # created: (id, category, ticketCount)
     with _cursor() as cur:
         # 1. Find the clusters: categories with 3+ closed tickets that no KB article covers.
         cur.execute(
@@ -251,9 +258,7 @@ def run_validation_sweep():
                 "VALUES (?, ?, ?, ?, ?, ?, 'pending', SYSUTCDATETIME(), SYSUTCDATETIME())",
                 draft_id, f"Recurring issue: {category}", _draft_body(category, sources),
                 category, ",".join(str(r[0]).lower() for r in sources), len(sources))
-            drafts_created += 1
-            logger.info("DraftCreated id=%s category=%s ticketCount=%s",
-                        draft_id, category, len(sources))      # Step 5: custom event
+            created.append((draft_id, category, len(sources)))
 
             # 4. Flag the source tickets. 'needsKbArticle = 0' means only rows that
             #    actually change are counted, so a re-run reports 0.
@@ -266,19 +271,25 @@ def run_validation_sweep():
         # 5. THE GRADED RULE: a pending draft created more than 2 days ago becomes
         #    stale. 'stale = 0' skips drafts already flagged, so a re-run reports 0.
         #    Every other draft keeps its original state. OUTPUT returns the ids
-        #    that changed, so the log can name them.
+        #    that changed, so each one gets its own event.
         cur.execute(
             "UPDATE drafts SET stale = 1, updatedAt = SYSUTCDATETIME() "
             "OUTPUT INSERTED.id "
             "WHERE status = 'pending' AND stale = 0 "
             "AND createdAt < DATEADD(day, -2, SYSUTCDATETIME())")
         stale_ids = [str(row[0]).lower() for row in cur.fetchall()]
-        for stale_id in stale_ids:
-            logger.info("DraftStaleFlagged id=%s", stale_id)    # Step 5: custom event
+
+    # Step 5: the events go out only after the transaction has committed, so
+    # Application Insights never reports a draft that was rolled back.
+    for draft_id, category, ticket_count in created:
+        track_event("DraftCreated", draftId=draft_id, category=category,
+                    ticketCount=ticket_count)
+    for stale_id in stale_ids:
+        track_event("DraftStaleFlagged", draftId=stale_id)
 
     return {
         "updatedCount": len(stale_ids),     # the rubric's field: drafts this run marked stale
-        "draftsCreated": drafts_created,
+        "draftsCreated": len(created),
         "ticketsFlagged": tickets_flagged,
         "timestamp": ran_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }

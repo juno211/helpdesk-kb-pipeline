@@ -6,6 +6,7 @@ import azure.functions as func
 
 import db
 from api_common import check_api_key, error_response, json_response, read_json_object
+from telemetry import track_event
 
 bp = func.Blueprint()
 logger = logging.getLogger(__name__)
@@ -38,7 +39,9 @@ def validate_drafts(req: func.HttpRequest) -> func.HttpResponse:
     if denied is not None:
         return denied
     # No body and no ids: the sweep evaluates the whole collection itself.
-    logger.info("ValidationTriggered")               # Step 5: becomes a custom event
+    # Step 5 custom event. caller is the User-Agent, so the Logic App's 2 AM runs
+    # can be told apart from your own test calls.
+    track_event("ValidationTriggered", caller=req.headers.get("User-Agent", "unknown")[:100])
     result = db.run_validation_sweep()               # the five steps, in db.py
     logger.info("Validation finished updatedCount=%s draftsCreated=%s ticketsFlagged=%s",
                 result["updatedCount"], result["draftsCreated"], result["ticketsFlagged"])
@@ -94,7 +97,8 @@ def review_draft(req: func.HttpRequest) -> func.HttpResponse:
     if draft is None:      # someone moved it between steps 3 and 5
         return error_response(409, "The draft changed while you were reviewing it. "
                                    "GET it again and retry.")
-    logger.info("DraftReviewed id=%s from=%s to=%s", draft["id"], current, target)  # Step 5
+    track_event("DraftReviewed", draftId=draft["id"], fromStatus=current,
+                toStatus=target)                                 # Step 5 custom event
     return json_response(200, draft)
 
 
