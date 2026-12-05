@@ -136,9 +136,7 @@ def purge_tickets(req: func.HttpRequest) -> func.HttpResponse:
     return json_response(200, {"message": "All tickets deleted.", "deletedCount": count})
 
 
-@app.route(route="stats", methods=["GET"])
-def ticket_stats(req: func.HttpRequest) -> func.HttpResponse:
-    denied = check_api_key(req)
-    if denied is not None:
-        return denied
-    return json_response(200, db.ticket_stats())
+# Step 2: the drafts endpoints and GET /api/stats live in drafts_api.py.
+from drafts_api import bp as drafts_bp
+
+app.register_functions(drafts_bp)

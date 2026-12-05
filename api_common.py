@@ -2,9 +2,13 @@
 parsing. The messages match your midterm API, so every endpoint fails the same way."""
 import hmac
 import json
-import os
+import logging
 
 import azure.functions as func
+
+from vault import get_api_key
+
+logger = logging.getLogger(__name__)
 
 
 def json_response(status, payload):
@@ -19,15 +23,13 @@ def error_response(status, message, details=None):
     return json_response(status, payload)
 
 
-def _expected_key():
-    # Step 3 replaces this file so the key comes from Key Vault instead.
-    return os.environ.get("API_KEY")
-
-
 def check_api_key(req):
     """None if x-api-key is right; otherwise the 401 (or 500) response to return."""
-    expected = _expected_key()
-    if not expected:
+    try:
+        expected = get_api_key()        # Step 3: from Key Vault, cached per instance
+    except Exception:
+        # The full Key Vault error goes to the log (Gate 2 needs it), never to the caller.
+        logger.exception("Could not read helpdesk-api-key from Key Vault")
         return error_response(500, "Server misconfigured: no API key is available.")
     supplied = req.headers.get("x-api-key")
     if not supplied:

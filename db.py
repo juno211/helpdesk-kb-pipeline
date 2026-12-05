@@ -4,12 +4,17 @@ Every value goes into SQL through a ? placeholder. Column names only ever come
 from the fixed tuples in this file, never from a request, so the f-strings that
 build column lists can't be used for SQL injection.
 """
-import os
+import logging
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import pyodbc
+
+from vault import get_secret
+
+logger = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------ connections
@@ -18,7 +23,7 @@ def _connect():
     """One connection per request. Retries once on timeouts and dropped
     connections (OperationalError), never on a wrong password or driver name:
     those won't fix themselves, and a retry would only hide them."""
-    conn_str = os.environ["SQL_CONNECTION_STRING"]
+    conn_str = get_secret("sql-connection-string")      # Step 3: from Key Vault
     try:
         return pyodbc.connect(conn_str)
     except pyodbc.OperationalError:
@@ -175,3 +180,192 @@ def ticket_stats():
         by_status[status] = by_status.get(status, 0) + n
         by_priority[priority] = by_priority.get(priority, 0) + n
     return {"total": sum(by_status.values()), "byStatus": by_status, "byPriority": by_priority}
+
+
+# ------------------------------------------------------------------ drafts (Step 2)
+
+DRAFT_COLS = ("id", "title", "body", "category", "sourceTickets", "ticketCount", "status",
+              "reviewedBy", "reviewedAt", "authoredBy", "publishedId", "stale",
+              "createdAt", "updatedAt")
+DRAFT_QUEUE_COLS = tuple(c for c in DRAFT_COLS if c != "body")   # the queue skips the long body
+DRAFT_STATES = ("pending", "in_rewrite", "approved", "rejected", "published")
+
+
+def _draft(cur, row):
+    d = _row_dict(cur, row)
+    d["id"] = str(d["id"]).lower()
+    d["sourceTickets"] = [s for s in d["sourceTickets"].split(",") if s]
+    d["stale"] = bool(d["stale"])
+    for col in ("reviewedAt", "createdAt", "updatedAt"):
+        d[col] = _iso(d[col])
+    return d
+
+
+def _draft_body(category, sources):
+    """The stub a human rewrites: a plain header, then each source ticket's title
+    and description. Plain Python, no model involved."""
+    lines = [f"Recurring issue: {category}",
+             f"Drafted from {len(sources)} closed tickets that no KB article covers. "
+             "Rewrite before approving.", ""]
+    for _ticket_id, title, description in sources:
+        lines.append(f"- {title}")
+        if description:
+            lines.append(f"  {description}")
+    return "\n".join(lines)
+
+
+def run_validation_sweep():
+    """PATCH /api/drafts/validate. The spec's five steps, in order, as ONE
+    transaction: if any step fails, nothing from this run is saved."""
+    ran_at = datetime.now(timezone.utc)
+    drafts_created = tickets_flagged = 0
+    with _cursor() as cur:
+        # 1. Find the clusters: categories with 3+ closed tickets that no KB article covers.
+        cur.execute(
+            "SELECT category, COUNT(*) AS ticketCount FROM tickets "
+            "WHERE status = 'closed' AND kbArticleId IS NULL "
+            "GROUP BY category HAVING COUNT(*) >= 3")
+        clusters = [row[0] for row in cur.fetchall()]
+
+        # 2. Duplicate guard: skip categories that already have a draft in the queue.
+        #    'rejected' doesn't block, on purpose: 3 more tickets after a rejection
+        #    is new evidence that the rejection was wrong.
+        cur.execute("SELECT category FROM drafts "
+                    "WHERE status IN ('pending', 'in_rewrite', 'approved')")
+        queued = {row[0].lower() for row in cur.fetchall()}    # SQL Server compares
+                                                               # case-insensitively; match it
+        for category in clusters:
+            if category.lower() in queued:
+                continue
+
+            # 3. Create one draft from the cluster's source tickets.
+            cur.execute(
+                "SELECT id, title, description FROM tickets "
+                "WHERE status = 'closed' AND kbArticleId IS NULL AND category = ? "
+                "ORDER BY createdAt", category)
+            sources = cur.fetchall()
+            draft_id = str(uuid.uuid4())
+            cur.execute(
+                "INSERT INTO drafts (id, title, body, category, sourceTickets, ticketCount, "
+                "status, createdAt, updatedAt) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', SYSUTCDATETIME(), SYSUTCDATETIME())",
+                draft_id, f"Recurring issue: {category}", _draft_body(category, sources),
+                category, ",".join(str(r[0]).lower() for r in sources), len(sources))
+            drafts_created += 1
+            logger.info("DraftCreated id=%s category=%s ticketCount=%s",
+                        draft_id, category, len(sources))      # Step 5: custom event
+
+            # 4. Flag the source tickets. 'needsKbArticle = 0' means only rows that
+            #    actually change are counted, so a re-run reports 0.
+            cur.execute(
+                "UPDATE tickets SET needsKbArticle = 1, updatedAt = SYSUTCDATETIME() "
+                "WHERE status = 'closed' AND kbArticleId IS NULL "
+                "AND category = ? AND needsKbArticle = 0", category)
+            tickets_flagged += cur.rowcount
+
+        # 5. THE GRADED RULE: a pending draft created more than 2 days ago becomes
+        #    stale. 'stale = 0' skips drafts already flagged, so a re-run reports 0.
+        #    Every other draft keeps its original state. OUTPUT returns the ids
+        #    that changed, so the log can name them.
+        cur.execute(
+            "UPDATE drafts SET stale = 1, updatedAt = SYSUTCDATETIME() "
+            "OUTPUT INSERTED.id "
+            "WHERE status = 'pending' AND stale = 0 "
+            "AND createdAt < DATEADD(day, -2, SYSUTCDATETIME())")
+        stale_ids = [str(row[0]).lower() for row in cur.fetchall()]
+        for stale_id in stale_ids:
+            logger.info("DraftStaleFlagged id=%s", stale_id)    # Step 5: custom event
+
+    return {
+        "updatedCount": len(stale_ids),     # the rubric's field: drafts this run marked stale
+        "draftsCreated": drafts_created,
+        "ticketsFlagged": tickets_flagged,
+        "timestamp": ran_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def list_drafts(status=None):
+    """GET /api/drafts: the review queue, oldest first, without the long body."""
+    sql = f"SELECT {', '.join(DRAFT_QUEUE_COLS)} FROM drafts"
+    params = []
+    if status is not None:
+        sql += " WHERE status = ?"
+        params.append(status)
+    sql += " ORDER BY createdAt, id"
+    with _cursor() as cur:
+        cur.execute(sql, *params)
+        return [_draft(cur, row) for row in cur.fetchall()]
+
+
+def get_draft(raw_id):
+    """GET /api/drafts/{id}: one draft including its body, or None (404)."""
+    draft_id = parse_id(raw_id)
+    if draft_id is None:
+        return None
+    with _cursor() as cur:
+        cur.execute(f"SELECT {', '.join(DRAFT_COLS)} FROM drafts WHERE id = ?", draft_id)
+        row = cur.fetchone()
+        return _draft(cur, row) if row else None
+
+
+def get_draft_status(raw_id):
+    """Just the current status, or None (404). The PUT handler checks the move against it."""
+    draft_id = parse_id(raw_id)
+    if draft_id is None:
+        return None
+    with _cursor() as cur:
+        cur.execute("SELECT status FROM drafts WHERE id = ?", draft_id)
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def apply_transition(raw_id, from_status, to_status, fields):
+    """Move a draft one step. The handler already checked the move is legal.
+    'AND status = ?' makes this compare-and-set: if someone else moved the draft
+    since the handler looked, nothing changes and this returns None (409)."""
+    sets, params = ["status = ?", "updatedAt = SYSUTCDATETIME()"], [to_status]
+    if "reviewedBy" in fields:              # triage: who decided, and when (server clock)
+        sets += ["reviewedBy = ?", "reviewedAt = SYSUTCDATETIME()"]
+        params.append(fields["reviewedBy"])
+    for col in ("authoredBy", "body", "publishedId"):
+        if col in fields:
+            sets.append(f"{col} = ?")
+            params.append(fields[col])
+    sql = (f"UPDATE drafts SET {', '.join(sets)} "
+           f"OUTPUT {_out('INSERTED', DRAFT_COLS)} WHERE id = ? AND status = ?")
+    with _cursor() as cur:
+        cur.execute(sql, *params, parse_id(raw_id), from_status)
+        row = cur.fetchone()
+        return _draft(cur, row) if row else None
+
+
+def delete_draft(raw_id):
+    """DELETE /api/drafts/{id}: discard a draft outright. Returns it, or None (404)."""
+    draft_id = parse_id(raw_id)
+    if draft_id is None:
+        return None
+    with _cursor() as cur:
+        cur.execute(f"DELETE FROM drafts OUTPUT {_out('DELETED', DRAFT_COLS)} WHERE id = ?",
+                    draft_id)
+        row = cur.fetchone()
+        return _draft(cur, row) if row else None
+
+
+def system_stats():
+    """GET /api/stats from Step 2 on: both tables plus the stale count, in one call."""
+    with _cursor() as cur:
+        cur.execute("SELECT status, COUNT(*) FROM tickets GROUP BY status")
+        ticket_rows = cur.fetchall()
+        cur.execute("SELECT status, COUNT(*) FROM drafts GROUP BY status")
+        draft_rows = cur.fetchall()
+        # Stale means 'the queue is sitting on it', so only pending drafts count.
+        cur.execute("SELECT COUNT(*) FROM drafts WHERE status = 'pending' AND stale = 1")
+        stale = cur.fetchone()[0]
+    tickets = {"total": 0, **dict.fromkeys(TICKET_STATUSES, 0)}
+    for status, n in ticket_rows:
+        tickets[status] = tickets.get(status, 0) + n
+        tickets["total"] += n
+    drafts = dict.fromkeys(DRAFT_STATES, 0)
+    for status, n in draft_rows:
+        drafts[status] = n
+    return {"tickets": tickets, "drafts": drafts, "staleDrafts": stale}
